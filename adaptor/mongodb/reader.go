@@ -140,17 +140,62 @@ func (r *Reader) iterate(lastID interface{}, s *mgo.Session, c string) <-chan me
 		db := s.DB("").Name
 		canReissueQuery := r.requeryable(c, s)
 		for {
+			startTime := time.Now()
 			log.With("collection", c).Infoln("iterating...")
 			session := s.Copy()
 			iter := r.catQuery(c, lastID, session).Iter()
 			var result bson.M
+			docCount := 0
+			largeDocCount := 0
+			maxDocSize := 0
+			
 			for iter.Next(&result) {
+				docCount++
+				docSize := len(fmt.Sprintf("%v", result))
+				if docSize > maxDocSize {
+					maxDocSize = docSize
+				}
+				
+				// Log large documents that might cause processing issues
+				if docSize > 1000000 { // 1MB threshold
+					largeDocCount++
+					log.With("database", db).
+						With("collection", c).
+						With("doc_id", result["_id"]).
+						With("doc_size_bytes", docSize).
+						Infof("WARN: large document detected (%d bytes)", docSize)
+				}
+				
 				if id, ok := result["_id"]; ok {
 					lastID = id
 				}
+				
+				processingStart := time.Now()
 				msgChan <- message.From(ops.Insert, c, data.Data(result))
+				processingTime := time.Since(processingStart)
+				
+				// Log slow document processing
+				if processingTime > 1*time.Second {
+					log.With("database", db).
+						With("collection", c).
+						With("doc_id", result["_id"]).
+						With("processing_time_ms", processingTime.Milliseconds()).
+						With("doc_size_bytes", docSize).
+						Infof("SLOW: document processing (%d ms)", processingTime.Milliseconds())
+				}
+				
 				result = bson.M{}
 			}
+			
+			iterationDuration := time.Since(startTime)
+			log.With("database", db).
+				With("collection", c).
+				With("doc_count", docCount).
+				With("large_doc_count", largeDocCount).
+				With("max_doc_size_bytes", maxDocSize).
+				With("iteration_duration_ms", iterationDuration.Milliseconds()).
+				Infof("iteration stats: processed %d docs in %d ms", docCount, iterationDuration.Milliseconds())
+			
 			if err := iter.Err(); err != nil {
 				log.With("database", db).With("collection", c).Errorf("error reading, %s", err)
 				session.Close()
@@ -231,14 +276,61 @@ func (r *Reader) tailCollection(c string, mgoSession *mgo.Session, oplogTime bso
 		)
 		defer iter.Close()
 
+		tailingStartTime := time.Now()
+		docCount := 0
+		largeDocCount := 0
+		maxDocSize := 0
+		lastActivityTime := time.Now()
+
+		logTailStats := func(reason string) {
+			tailingDuration := time.Since(tailingStartTime)
+			timeSinceLastActivity := time.Since(lastActivityTime)
+			log.With("db", db).
+				With("collection", c).
+				With("doc_count", docCount).
+				With("large_doc_count", largeDocCount).
+				With("max_doc_size_bytes", maxDocSize).
+				With("tailing_duration_ms", tailingDuration.Milliseconds()).
+				With("time_since_last_activity_ms", timeSinceLastActivity.Milliseconds()).
+				With("reason", reason).
+				Infof("tailing stats: processed %d docs in %d ms, last activity %d ms ago",
+					docCount, tailingDuration.Milliseconds(), timeSinceLastActivity.Milliseconds())
+		}
+
+		// Log stats periodically
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		
+		go func() {
+			for {
+				select {
+				case <-ticker.C:
+					logTailStats("periodic")
+				case <-done:
+					return
+				}
+			}
+		}()
+
 		for {
-			log.With("db", db).Infof("tailing oplog with query %+v", query)
+			log.With("db", db).
+				With("oplog_timeout", r.oplogTimeout).
+				Infof("tailing oplog with query %+v", query)
+				
 			select {
 			case <-done:
 				log.With("db", db).Infoln("tailing stopping...")
+				logTailStats("stopping")
 				return
 			default:
+				iterStartTime := time.Now()
+				iterDocCount := 0
+				
 				for iter.Next(&result) {
+					lastActivityTime = time.Now()
+					iterDocCount++
+					docCount++
+					
 					if result.validOp(ns) {
 						var (
 							doc bson.M
@@ -254,29 +346,77 @@ func (r *Reader) tailCollection(c string, mgoSession *mgo.Session, oplogTime bso
 							doc = result.O
 						case "u":
 							op = ops.Update
+							getDocStart := time.Now()
 							doc, err = r.getOriginalDoc(result.O2, c, mgoSession)
+							getDocDuration := time.Since(getDocStart)
+							
+							if getDocDuration > 1*time.Second {
+								log.With("ns", result.Ns).
+									With("get_doc_duration_ms", getDocDuration.Milliseconds()).
+									Infof("WARN: slow getOriginalDoc operation (%d ms)", getDocDuration.Milliseconds())
+							}
+							
 							if err != nil {
 								// errors aren't fatal here, but we need to send it down the pipe
-								log.With("ns", result.Ns).Errorf("unable to getOriginalDoc, %s", err)
+								log.With("ns", result.Ns).
+									With("get_doc_duration_ms", getDocDuration.Milliseconds()).
+									Errorf("unable to getOriginalDoc, %s", err)
 								continue
 							}
+						}
+
+						docSize := len(fmt.Sprintf("%v", doc))
+						if docSize > maxDocSize {
+							maxDocSize = docSize
+						}
+						
+						// Log large documents that might cause processing issues
+						if docSize > 1000000 { // 1MB threshold
+							largeDocCount++
+							log.With("ns", result.Ns).
+								With("op", result.Op).
+								With("doc_size_bytes", docSize).
+								Infof("WARN: large document in oplog (%d bytes)", docSize)
 						}
 
 						msg := message.From(op, c, data.Data(doc)).(*message.Base)
 						msg.TS = int64(result.Ts) >> 32
 
+						sendStart := time.Now()
 						out <- client.MessageSet{
 							Msg:       msg,
 							Timestamp: msg.TS,
 							Mode:      commitlog.Sync,
 						}
+						sendDuration := time.Since(sendStart)
+						
+						// Log slow message sending
+						if sendDuration > 1*time.Second {
+							log.With("ns", result.Ns).
+								With("op", result.Op).
+								With("doc_size_bytes", docSize).
+								With("send_duration_ms", sendDuration.Milliseconds()).
+								Infof("WARN: slow message sending (%d ms)", sendDuration.Milliseconds())
+						}
+						
 						oplogTime = result.Ts
 					}
 					result = oplogDoc{}
 				}
+				
+				iterDuration := time.Since(iterStartTime)
+				if iterDocCount > 0 {
+					log.With("db", db).
+						With("collection", c).
+						With("iter_doc_count", iterDocCount).
+						With("iter_duration_ms", iterDuration.Milliseconds()).
+						Debugf("processed %d docs in iteration in %d ms",
+							iterDocCount, iterDuration.Milliseconds())
+				}
 			}
 
 			if iter.Timeout() {
+				log.With("db", db).Debugln("oplog iterator timeout, continuing...")
 				continue
 			}
 			if iter.Err() != nil {
@@ -285,6 +425,11 @@ func (r *Reader) tailCollection(c string, mgoSession *mgo.Session, oplogTime bso
 			}
 
 			query = bson.M{"ts": bson.M{"$gte": oplogTime}}
+			log.With("db", db).
+				With("collection", c).
+				With("oplog_time", oplogTime).
+				Debugln("recreating oplog iterator")
+				
 			iter = collection.Find(query).LogReplay().Tail(r.oplogTimeout)
 			time.Sleep(100 * time.Millisecond)
 		}

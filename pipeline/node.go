@@ -31,7 +31,7 @@ import (
 
 const (
 	defaultCompactionInterval = 1 * time.Hour
-	defaultWriteTimeout       = 5 * time.Second
+	defaultWriteTimeout       = 30 * time.Second
 )
 
 var (
@@ -514,6 +514,14 @@ type writeResult struct {
 }
 
 func (n *Node) write(msg message.Msg, off offset.Offset) (message.Msg, error) {
+	startTime := time.Now()
+	msgSize := len(fmt.Sprintf("%v", msg.Data()))
+	n.l.With("namespace", msg.Namespace()).
+		With("operation", msg.OP()).
+		With("msg_size_bytes", msgSize).
+		With("write_timeout", n.writeTimeout).
+		Debugln("starting write operation")
+
 	if n.om != nil {
 		n.offsetLock.Lock()
 		msg = message.WithConfirms(n.confirms, msg)
@@ -530,7 +538,13 @@ func (n *Node) write(msg message.Msg, off offset.Offset) (message.Msg, error) {
 		}
 		return msg, nil
 	}
+	
+	transformStart := time.Now()
 	msg, err := n.applyTransforms(msg)
+	transformDuration := time.Since(transformStart)
+	n.l.With("transform_duration_ms", transformDuration.Milliseconds()).
+		Debugln("transform completed")
+	
 	if err != nil {
 		return nil, err
 	} else if msg == nil {
@@ -549,20 +563,63 @@ func (n *Node) write(msg message.Msg, off offset.Offset) (message.Msg, error) {
 		n.pendingOffsets = append(n.pendingOffsets, off)
 		n.offsetLock.Unlock()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), n.writeTimeout)
+	
+	// Adjust timeout for large documents
+	msgSize = len(fmt.Sprintf("%v", msg.Data()))
+	timeout := n.writeTimeout
+	
+	// For large documents, increase the timeout proportionally
+	if msgSize > 1000000 { // 1MB
+		// Scale timeout based on document size, with a maximum of 5x the original timeout
+		scaleFactor := float64(msgSize) / 1000000.0
+		if scaleFactor > 5.0 {
+			scaleFactor = 5.0
+		}
+		timeout = time.Duration(float64(timeout) * scaleFactor)
+		n.l.With("original_timeout", n.writeTimeout).
+			With("adjusted_timeout", timeout).
+			With("msg_size_bytes", msgSize).
+			Infof("increased timeout for large document (%d bytes)", msgSize)
+	}
+	
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	c := make(chan writeResult)
 	go func() {
+		writeStart := time.Now()
 		m, err := client.Write(n.c, n.writer, msg)
+		writeDuration := time.Since(writeStart)
 		if err != nil {
-			n.l.Errorf("write error, %s", err)
+			n.l.With("write_duration_ms", writeDuration.Milliseconds()).
+				With("msg_size_bytes", msgSize).
+				Errorf("write error after %v ms: %s", writeDuration.Milliseconds(), err)
+		} else {
+			if writeDuration > 1*time.Second {
+				n.l.With("write_duration_ms", writeDuration.Milliseconds()).
+					With("msg_size_bytes", msgSize).
+					Infof("WARN: slow write operation (%d ms)", writeDuration.Milliseconds())
+			} else {
+				n.l.With("write_duration_ms", writeDuration.Milliseconds()).
+					Debugln("write completed successfully")
+			}
 		}
 		c <- writeResult{m, err}
 	}()
+	
 	select {
 	case wr := <-c:
+		totalDuration := time.Since(startTime)
+		n.l.With("total_duration_ms", totalDuration.Milliseconds()).
+			Debugln("write operation completed")
 		return wr.msg, wr.err
 	case <-ctx.Done():
+		totalDuration := time.Since(startTime)
+		n.l.With("total_duration_ms", totalDuration.Milliseconds()).
+			With("namespace", msg.Namespace()).
+			With("msg_size_bytes", msgSize).
+			With("write_timeout", timeout).
+			With("original_timeout", n.writeTimeout).
+			Errorln("context deadline exceeded in write operation")
 		return nil, ctx.Err()
 	}
 }

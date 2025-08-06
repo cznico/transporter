@@ -142,6 +142,34 @@ func (w *Writer) Close() {
 func (w *Writer) preBulkProcessor(executionID int64, requests []elastic.BulkableRequest) {
 	// we need to lock the Writer to ensure the confirmChan is not changed until postBulkProcessor has been called
 	w.Lock()
+	
+	// Log information about the bulk request
+	totalSize := 0
+	opCounts := make(map[string]int)
+	
+	for _, req := range requests {
+		// Get request type
+		reqType := "unknown"
+		switch req.(type) {
+		case *elastic.BulkIndexRequest:
+			reqType = "index"
+		case *elastic.BulkUpdateRequest:
+			reqType = "update"
+		case *elastic.BulkDeleteRequest:
+			reqType = "delete"
+		}
+		opCounts[reqType]++
+		
+		// Estimate size
+		reqJson, _ := req.Source()
+		totalSize += len(fmt.Sprintf("%v", reqJson))
+	}
+	
+	w.logger.With("executionID", executionID).
+		With("request_count", len(requests)).
+		With("estimated_size_bytes", totalSize).
+		With("operations", fmt.Sprintf("%v", opCounts)).
+		Infof("starting bulk operation with %d requests (%d bytes)", len(requests), totalSize)
 }
 
 func (w *Writer) postBulkProcessor(executionID int64, reqs []elastic.BulkableRequest, resp *elastic.BulkResponse, err error) {
@@ -149,12 +177,31 @@ func (w *Writer) postBulkProcessor(executionID int64, reqs []elastic.BulkableReq
 	if resp != nil && err == nil {
 		w.logger.With("executionID", executionID).
 			With("took", fmt.Sprintf("%dms", resp.Took)).
-			With("succeeeded", len(resp.Succeeded())).
+			With("succeeded", len(resp.Succeeded())).
 			With("failed", len(resp.Failed())).
-			Debugln("_bulk flush completed")
+			With("request_count", len(reqs)).
+			Infof("_bulk flush completed: %d succeeded, %d failed, took %dms",
+				len(resp.Succeeded()), len(resp.Failed()), resp.Took)
+
+		// Log slow bulk operations
+		if resp.Took > 10000 { // 10 seconds
+			w.logger.With("executionID", executionID).
+				With("took_ms", resp.Took).
+				With("request_count", len(reqs)).
+				Infof("WARN: slow bulk operation detected (%dms)", resp.Took)
+		}
 
 		if len(resp.Failed()) > 0 {
+			// Group failures by error type for better analysis
+			errorCounts := make(map[string]int)
+			
 			for i, f := range resp.Failed() {
+				errorType := "unknown"
+				if f.Error != nil {
+					errorType = f.Error.Type
+				}
+				errorCounts[errorType]++
+				
 				w.logger.With("executionID", executionID).
 					With("index", f.Index).
 					With("type", f.Type).
@@ -162,6 +209,10 @@ func (w *Writer) postBulkProcessor(executionID int64, reqs []elastic.BulkableReq
 					With("error", fmt.Sprintf("%#v", f.Error)).
 					Errorln(fmt.Sprintf("_bulk failed list [%d]", i))
 			}
+			
+			w.logger.With("executionID", executionID).
+				With("error_counts", fmt.Sprintf("%v", errorCounts)).
+				Errorf("bulk operation had %d failures", len(resp.Failed()))
 		}
 
 		if w.confirmChan != nil && len(resp.Failed()) == 0 {
@@ -169,7 +220,9 @@ func (w *Writer) postBulkProcessor(executionID int64, reqs []elastic.BulkableReq
 		}
 	}
 	if err != nil {
-		w.logger.With("executionID", executionID).Errorln(err)
+		w.logger.With("executionID", executionID).
+			With("request_count", len(reqs)).
+			Errorf("bulk operation error: %s", err)
 	}
 	w.writeErr = err
 }
